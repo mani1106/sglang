@@ -85,11 +85,6 @@ class Qwen3ForPooledOutput(nn.Module):
 
         params_dict = dict(self.named_parameters())
         for name, loaded_weight in weights:
-            if name == "score.bias" and name not in params_dict:
-                raise ValueError(
-                    "Checkpoint has score.bias, but the sequence-classification "
-                    "score head is bias-free (as in HF transformers)."
-                )
             # Skip lm_head weights (pooled output models don't have lm_head)
             if name.startswith("lm_head"):
                 continue
@@ -137,8 +132,11 @@ class Qwen3ForSequenceClassification(Qwen3ForPooledOutput):
         prefix: str = "",
     ) -> None:
         super().__init__(config, quant_config, prefix)
-        # Matches HF GenericForSequenceClassification, whose score head has no bias.
-        self.score = nn.Linear(config.hidden_size, config.num_labels, bias=False)
+        # HF GenericForSequenceClassification's score head has no bias. A
+        # zero-initialized bias scores bias-free checkpoints the same way, and
+        # loads score.bias from checkpoints that ship one.
+        self.score = nn.Linear(config.hidden_size, config.num_labels)
+        nn.init.zeros_(self.score.bias)
         # Use normalize=True for qwen3 embedding based on official implementation
         # Reference: https://github.com/QwenLM/Qwen3-Embedding/blob/main/examples/qwen3_embedding_transformers.py#L55
         # Official code: output = F.normalize(output, p=2, dim=1)

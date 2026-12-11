@@ -43,8 +43,11 @@ class Qwen2ForSequenceClassification(nn.Module):
         self.model = Qwen2Model(
             config, quant_config=quant_config, prefix=add_prefix("model", prefix)
         )
-        # Matches HF GenericForSequenceClassification, whose score head has no bias.
-        self.score = nn.Linear(config.hidden_size, config.num_labels, bias=False)
+        # HF GenericForSequenceClassification's score head has no bias. A
+        # zero-initialized bias scores bias-free checkpoints the same way, and
+        # loads score.bias from checkpoints that ship one.
+        self.score = nn.Linear(config.hidden_size, config.num_labels)
+        nn.init.zeros_(self.score.bias)
         self.pooler = Pooler(pooling_type=PoolingType.LAST, normalize=False)
 
     @torch.no_grad()
@@ -69,11 +72,6 @@ class Qwen2ForSequenceClassification(nn.Module):
         # Filter out lm_head weights of Qwen2ForCausalLM
         filtered_weights = []
         for name, w in weights:
-            if name == "score.bias":
-                raise ValueError(
-                    "Checkpoint has score.bias, but the sequence-classification "
-                    "score head is bias-free (as in HF transformers)."
-                )
             if not name.startswith("lm_head"):
                 filtered_weights.append((name, w))
         return Qwen2ForCausalLM._legacy_load_weights(self, filtered_weights)
