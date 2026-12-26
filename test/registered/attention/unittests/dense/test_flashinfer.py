@@ -85,6 +85,37 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
                 disable_cuda_graph=not decode_graphs,
             )
 
+    def test_mis_packed_kv_and_pool_replanning(self):
+        """Direct pages must ignore stale pool rows and not leak into generation."""
+        fixture = self._flashinfer_fixture(is_dllm=False, decode_graphs=False)
+        backend = fixture.backend
+        batch = fixture.forward_batch
+        layer = fixture.actual_module.attn
+        backend.enable_mis = True
+        backend.allow_direct_mis_kv = True
+        batch.multi_item_delimiter_indices = [
+            torch.tensor([i, 16, 31]) for i in (2, 3, 4, 5)
+        ]
+        q, k, v = torch.randn(128, 8, 128, device="cuda", dtype=torch.bfloat16).split(
+            [4, 2, 2], dim=1
+        )
+        k_pool, v_pool = backend.kv_layers.read(layer.layer_id).kv()
+
+        def run(prefill_only):
+            batch.is_prefill_only = prefill_only
+            backend.init_forward_metadata(batch)
+            return backend.forward_extend(q, k, v, layer, batch)
+
+        expected = run(False)
+        k_pool.zero_()
+        v_pool.zero_()
+        torch.testing.assert_close(run(True), expected, rtol=0, atol=0)
+        self.assertEqual(k_pool.count_nonzero().item(), 0)
+        self.assertEqual(v_pool.count_nonzero().item(), 0)
+        torch.testing.assert_close(run(False), expected, rtol=0, atol=0)
+        torch.testing.assert_close(k_pool[batch.out_cache_loc].view_as(k), k)
+        torch.testing.assert_close(v_pool[batch.out_cache_loc].view_as(v), v)
+
     @unittest.skipUnless(
         torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10,
         "Blackwell ragged prefill backend selection",
