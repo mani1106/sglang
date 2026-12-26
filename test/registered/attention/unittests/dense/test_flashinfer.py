@@ -6,8 +6,10 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_exec, get_memory, get_platform
 from sglang.srt.utils import is_flashinfer_available
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.attention_unittest import case_checks, dense_cases
@@ -88,11 +90,20 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
     def test_mis_packed_kv_and_pool_replanning(self):
         """Direct pages must ignore stale pool rows and not leak into generation."""
         fixture = self._flashinfer_fixture(is_dllm=False, decode_graphs=False)
-        backend = fixture.backend
         batch = fixture.forward_batch
         layer = fixture.actual_module.attn
-        backend.enable_mis = True
-        backend.allow_direct_mis_kv = True
+        with (
+            patch.object(
+                fixture.runner.model_config.hf_config,
+                "architectures",
+                ["Qwen3ForCausalLM"],
+            ),
+            get_exec().features.override(enable_mis=True),
+            get_memory().override(disable_radix_cache=True),
+        ):
+            backend = FlashInferAttnBackend(fixture.runner)
+            with get_memory().override(disable_radix_cache=False):
+                self.assertFalse(backend._supports_direct_mis_kv(torch.bfloat16))
         batch.multi_item_delimiter_indices = [
             torch.tensor([i, 16, 31]) for i in (2, 3, 4, 5)
         ]
@@ -101,18 +112,24 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
         )
         k_pool, v_pool = backend.kv_layers.read(layer.layer_id).kv()
 
-        def run(prefill_only):
+        def run(keys, prefill_only):
             batch.is_prefill_only = prefill_only
             backend.init_forward_metadata(batch)
-            return backend.forward_extend(q, k, v, layer, batch)
+            return backend.forward_extend(q, keys, v, layer, batch)
 
-        expected = run(False)
+        expected = run(k, False)
+        for keys in (k, k.contiguous()):
+            k_pool.zero_()
+            v_pool.zero_()
+            torch.testing.assert_close(run(keys, True), expected, rtol=0, atol=0)
+            if get_platform().is_sm90:
+                self.assertEqual(k_pool.count_nonzero().item(), 0)
+                self.assertEqual(v_pool.count_nonzero().item(), 0)
+            else:
+                torch.testing.assert_close(k_pool[batch.out_cache_loc].view_as(k), k)
         k_pool.zero_()
         v_pool.zero_()
-        torch.testing.assert_close(run(True), expected, rtol=0, atol=0)
-        self.assertEqual(k_pool.count_nonzero().item(), 0)
-        self.assertEqual(v_pool.count_nonzero().item(), 0)
-        torch.testing.assert_close(run(False), expected, rtol=0, atol=0)
+        torch.testing.assert_close(run(k, False), expected, rtol=0, atol=0)
         torch.testing.assert_close(k_pool[batch.out_cache_loc].view_as(k), k)
         torch.testing.assert_close(v_pool[batch.out_cache_loc].view_as(v), v)
 

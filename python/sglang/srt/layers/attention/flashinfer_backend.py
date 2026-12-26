@@ -678,12 +678,15 @@ class FlashInferAttnBackend(AttentionBackend):
             type(self) is FlashInferAttnBackend
             and self._model_config.hf_config.architectures == ["Qwen3ForCausalLM"]
             and self._model_config.head_dim == self._model_config.v_head_dim == 128
+            and self._model_config.quantization is None
             and get_platform().is_sm90
             and self.prefill_backend == "fa2"
             and self.dispatch_reason is None
             and self.page_size == 1
             and dtype == self.flashinfer_kv_cache_dtype == torch.bfloat16
             and not self.prefill_uses_dequant_workspace
+            and not self.enable_deterministic
+            and get_exec().deterministic.rl_on_policy_target is None
             and parallel.attn_dp_size == 1
             and parallel.attn_cp_size == 1
             and parallel.attn_dcp_size == 1
@@ -1297,6 +1300,8 @@ class FlashInferAttnBackend(AttentionBackend):
                 and multi_item_params.is_enabled()
                 and forward_batch.forward_mode == ForwardMode.EXTEND
                 and forward_batch.is_prefill_only
+                and forward_batch.input_ids is not None
+                and forward_batch.input_embeds is None
                 and forward_batch.extend_prefix_lens_cpu is not None
                 and not any(forward_batch.extend_prefix_lens_cpu)
                 and forward_batch.seq_lens_sum == forward_batch.extend_num_tokens
